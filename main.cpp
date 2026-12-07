@@ -11,6 +11,10 @@
 #include "esp_adc/adc_oneshot.h"
 #include "esp_adc/adc_cali.h"
 #include "esp_adc/adc_cali_scheme.h"
+#include <esp_task_wdt.h> //Vigilancia de tareas
+#include <esp_log.h>      //Registro de eventos
+#include "esp_system.h"
+#include "math.h"
 
 
 
@@ -18,15 +22,17 @@
 #define ACS712_CHANNEL ADC_CHANNEL_6   // GPIO34
 #define VOLTAGE_CHANNEL ADC_CHANNEL_7  // GPIO35
 #define ADC_ATTEN ADC_ATTEN_DB_12
-#define SENSITIVITY 0.07259f
+#define SENSITIVITY 0.1850068f
 #define R1 10000.0f
-#define R2 18000.0f
+#define R2 20000.0f
 #define DIVIDER_FACTOR ((R1+R2)/R2)
 #define RV1 47000.0f
 #define RV2 10000.0f
 #define VOLTAGE_DIVIDER_FACTOR ((RV1+RV2)/RV2)
-#define NUM_SAMPLES 32
-#define ZERO_SAMPLES 200
+#define NUM_SAMPLES 128
+#define ZERO_SAMPLES 1000
+#define ADC_FILTER_ALPHA 0.8f
+#define INA_FILTER_ALPHA 1.0f
 
 #define I2C_SDA_GPIO 21
 #define I2C_SCL_GPIO 22
@@ -34,8 +40,14 @@
 #define INA219_ADDR 0x40
 #define LCD_ADDR 0x27
 #define OLED_ADDR 0x3C
-#define NUM_SENSORS 3
+#define NUM_SENSORS 4
+static const uint8_t INA_CHANNELS[NUM_SENSORS] = {2, 3, 4, 5};
 #define LCD_COLS 16
+
+#define INA_ZERO_THRESHOLD  0.001f
+#define ACS_ZERO_THRESHOLD  0.010f
+
+
 #define LCD_ROWS 2
 #define OLED_WIDTH 128
 #define OLED_HEIGHT 64
@@ -74,9 +86,64 @@ static bool oled_disponible = false;
 static uint8_t oledBuffer[1024];
 static adc_oneshot_unit_handle_t adc_handle;
 static adc_cali_handle_t cali_handle;
-static float zeroVoltage = 2.5f;
+static float zeroVoltage = 2.6550f;
 struct Medicion { float voltaje, corriente, potencia; bool valido; };
 static Medicion mediciones[NUM_SENSORS] = {};
+
+struct LowPassFilter {
+    float value = 0.0f;
+    bool initialized = false;
+};
+
+static LowPassFilter current_voltage_filter;
+static LowPassFilter source_voltage_filter;
+static LowPassFilter ina_voltage_filters[NUM_SENSORS];
+static LowPassFilter ina_current_filters[NUM_SENSORS];
+
+static float lowPassFilter(float input, LowPassFilter &filter, float alpha) {
+    if (!filter.initialized) {
+        filter.value = input;
+        filter.initialized = true;
+    } else {
+        filter.value += alpha * (input - filter.value);
+    }
+    return filter.value;
+}
+
+static esp_timer_handle_t measurement_timer_handle;
+static esp_timer_handle_t lcd_timer_handle;
+
+static volatile bool measurement_interrupt_flag = false;
+static volatile bool lcd_interrupt_flag = false;
+
+static void measurementTimerInterrupt(void *) {
+    measurement_interrupt_flag = true;
+}
+
+static void lcdTimerInterrupt(void *) {
+    lcd_interrupt_flag = true;
+}
+
+static void startPeriodicTimer(
+    esp_timer_handle_t *timer_handle,
+    esp_timer_cb_t callback,
+    const char *name,
+    uint64_t period_us
+) {
+    esp_timer_create_args_t args = {};
+    args.callback = callback;
+    args.dispatch_method = ESP_TIMER_TASK;
+    args.name = name;
+    args.skip_unhandled_events = true;
+
+    ESP_ERROR_CHECK(esp_timer_create(&args, timer_handle));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(*timer_handle, period_us));
+}
+
+
+
+
+
 
 static void i2c_init() {
     i2c_master_bus_config_t cfg = {};
@@ -120,13 +187,22 @@ static esp_err_t readRegister(uint8_t reg, uint16_t *value) {
     if (err == ESP_OK) *value = ((uint16_t)bytes[0] << 8) | bytes[1];
     return err;
 }
+
 static void configure_sensors() {
-    for (uint8_t i=0; i<NUM_SENSORS; ++i) {
-        esp_err_t err=seleccionar_canal(i);
-        if (err == ESP_OK) err = writeRegister(REG_CONFIG, INA219_CONFIG);
-        printf("INA219 canal %u: %s\n", (unsigned)i, esp_err_to_name(err));
+    for (uint8_t i = 0; i < NUM_SENSORS; ++i) {
+
+        esp_err_t err = seleccionar_canal(INA_CHANNELS[i]);
+
+        if (err == ESP_OK)
+            err = writeRegister(REG_CONFIG, INA219_CONFIG);
+
+        printf("INA%u canal %u: %s\n",
+               i + 1, INA_CHANNELS[i], esp_err_to_name(err));
     }
 }
+
+
+
 static void pwm_init() {
     ledc_timer_config_t t = {};
     t.speed_mode = PWM_MODE;
@@ -229,8 +305,6 @@ float readADCVoltage( adc_channel_t channel,int samples) {
         float adcVoltage = voltage_mV / 1000.0f;
 
         voltageSum += adcVoltage;
-
-        vTaskDelay(pdMS_TO_TICKS(2));
     }
 
     return voltageSum / samples;
@@ -242,6 +316,7 @@ float readADCVoltage( adc_channel_t channel,int samples) {
 
 float readCurrentSensorVoltage(int samples) {
 
+    
     float adcVoltage = readADCVoltage(ACS712_CHANNEL, samples);
 
     return adcVoltage * DIVIDER_FACTOR;
@@ -266,10 +341,9 @@ void calibrateACS712() {
     printf("\nCalibrando ACS712...\n");
     printf("No debe circular corriente.\n");
 
-    vTaskDelay(pdMS_TO_TICKS(1000));
+    vTaskDelay(pdMS_TO_TICKS(5000));
 
-    zeroVoltage =
-        readCurrentSensorVoltage(ZERO_SAMPLES);
+    zeroVoltage = readCurrentSensorVoltage(ZERO_SAMPLES);
 
     printf("Calibracion completada\n");
     printf("Voltaje cero: %.4f V\n", zeroVoltage);
@@ -659,16 +733,16 @@ static void lcd_linea(uint8_t fila, const char *texto) {
 static void leer_sensores() {
     for (uint8_t i = 0; i < NUM_SENSORS; ++i) {
         mediciones[i].valido = false;
-        esp_err_t err = seleccionar_canal(i);
+        esp_err_t err = seleccionar_canal(INA_CHANNELS[i]);
         if (err != ESP_OK) {
-            printf("Error TCA canal %u: %s\n", i, esp_err_to_name(err));
+            printf("Error TCA canal %u: %s\n", INA_CHANNELS[i], esp_err_to_name(err));
             continue;
         }
 
         // Evita transacciones de registro cuando no responde un INA.
         err = i2c_master_probe(bus_handle, INA219_ADDR, 100);
         if (err != ESP_OK) {
-            printf("INA219 canal %u no responde (0x40)\n", i);
+            printf("INA219 canal %u no responde (0x40)\n", INA_CHANNELS[i]);
             continue;
         }
         uint16_t shunt_u = 0, bus_u = 0;
@@ -681,8 +755,15 @@ static void leer_sensores() {
         }
         int16_t raw_shunt = (int16_t)shunt_u;
         float v_shunt = raw_shunt * 0.00001f;
-        float corriente = v_shunt / SHUNT_RESISTOR;
-        float voltaje = (bus_u >> 3) * 0.004f;
+
+        float corriente = lowPassFilter(
+            v_shunt / SHUNT_RESISTOR, ina_current_filters[i], INA_FILTER_ALPHA);
+            if (fabsf(corriente) < INA_ZERO_THRESHOLD) {
+                         corriente = 0.0f;
+            }
+
+        float voltaje = lowPassFilter(
+            (bus_u >> 3) * 0.004f, ina_voltage_filters[i], INA_FILTER_ALPHA);
         float potencia = voltaje * corriente;
         mediciones[i] = {voltaje, corriente, potencia, true};
 
@@ -714,6 +795,11 @@ static void lcd_mostrar(uint8_t sensor) {
 
 
 extern "C" void app_main() {
+
+    esp_reset_reason_t reason = esp_reset_reason();
+    printf("\nRESET REASON: %d\n", (int)reason);
+
+    esp_task_wdt_deinit();
    
     pwm_init();
     adc_init();
@@ -728,21 +814,39 @@ extern "C" void app_main() {
     set_pwm(LEDC_CHANNEL_3, MOSFET_DUTY); // GPIO4
     puts("CSV,Tiempo_s,ACS_V,ACS_A,ACS_W,INA1_V,INA1_A,INA1_W,INA2_V,INA2_A,INA2_W,INA3_V,INA3_A,INA3_W");
 
-    const int64_t interval_us = 10000; 
-    const int64_t lcd_interval_us = 2000000; 
-    int64_t next_read = esp_timer_get_time();
-    int64_t next_lcd = next_read;
+    startPeriodicTimer(&measurement_timer_handle, measurementTimerInterrupt,   "measurement", 10000);
+    startPeriodicTimer(&lcd_timer_handle, lcdTimerInterrupt, "lcd", 2000000);
+
     uint8_t sensor_visible = 0;
     while (true) {
-        const int64_t now = esp_timer_get_time();
-        if (now >= next_read) {
-            next_read = now + interval_us;
+        if (measurement_interrupt_flag) {
+            measurement_interrupt_flag = false;
             const int64_t inicio_medicion = esp_timer_get_time();
             // Medicion analogica ACS712, voltaje de entrada y potencia.
-            float v_acs = readCurrentSensorVoltage(NUM_SAMPLES);
+            const int64_t inicio_adc = esp_timer_get_time();
+            
+    float v_acs = lowPassFilter(
+    readCurrentSensorVoltage(NUM_SAMPLES),
+    current_voltage_filter,
+    ADC_FILTER_ALPHA
+);
+
             float current_acs = (v_acs - zeroVoltage) / SENSITIVITY;
-            float v_source = readSourceVoltage(NUM_SAMPLES);
+
+            // THRESHOLD PARA EL ACS712
+            if (fabsf(current_acs) < ACS_ZERO_THRESHOLD) {
+                current_acs = 0.0f;
+            }
+
+            printf("ACS Vout: %.5f V | Offset: %.5f V | Diferencia: %.5f V\n",v_acs, zeroVoltage, v_acs - zeroVoltage);
+
+            float v_source = lowPassFilter(readSourceVoltage(NUM_SAMPLES),source_voltage_filter, ADC_FILTER_ALPHA );
+
             float power_acs = v_source * current_acs;
+
+
+            const int64_t fin_adc = esp_timer_get_time();
+            const double duracion_adc_ms = (fin_adc - inicio_adc) / 1000.0;
 
 
 
@@ -754,8 +858,6 @@ extern "C" void app_main() {
             const double duracion_total_ms = (fin_ina - inicio_medicion) / 1000.0;
             const double time_s = esp_timer_get_time() / 1000000.0;
             oled_show(v_source, current_acs, power_acs);
-
-
 
 
             
@@ -771,6 +873,7 @@ extern "C" void app_main() {
                     printf("Tiempo: %.3f s | INA%d | SIN SENAL\n", time_s, i + 1);
                 }
             }
+            printf("Duracion lectura ADC: %.3f ms\n", duracion_adc_ms);
             printf("Duracion lectura INA219: %.3f ms\n", duracion_ina_ms);
             printf("Duracion medicion total (sin pantallas): %.3f ms\n", duracion_total_ms);
             // Fila CSV: mantenerla para extraerla del monitor serial.
@@ -785,11 +888,11 @@ extern "C" void app_main() {
             }
             printf("\n");
         }
-        if (now >= next_lcd) {
-            next_lcd = now + lcd_interval_us;
+        if (lcd_interrupt_flag) {
+            lcd_interrupt_flag = false;
             lcd_mostrar(sensor_visible);
             sensor_visible = (uint8_t)((sensor_visible + 1) % NUM_SENSORS);
         }
-        vTaskDelay(pdMS_TO_TICKS(5));
+        vTaskDelay(1);
     }
 }
